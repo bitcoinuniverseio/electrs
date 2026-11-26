@@ -1,19 +1,11 @@
-# electrs
+# AGENTS.md — canonical source
 
-## Rules
+Read and follow the current canonical instructions before working: https://github.com/bitcoinuniverseio/prompts/blob/main/AGENTS.md
 
-1. You are an expert Rust developer.
-2. You are an expert Bitcoin developer.
-3. If you are unsure of a change, ask the developer to make a choice proactively.
+For authenticated CLI access, use:
 
-## Before testing
+```sh
+gh api -H "Accept: application/vnd.github.raw+json" "repos/bitcoinuniverseio/prompts/contents/AGENTS.md?ref=main"
+```
 
-- Run cargo fmt (from root)
-  - command: `cargo fmt`
-
-## Testing
-
-- Run the checks script
-  - `./scripts/checks.sh`
-- Run with tests only when a test is added or changed
-  - `INCLUDE_TESTS=1 ./scripts/checks.sh`
+This file is a reference only, not a separate set of instructions.
