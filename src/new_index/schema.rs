@@ -71,7 +71,15 @@ impl Store {
                 headers_map.len(),
                 tip_hash
             );
-            HeaderList::new(headers_map, tip_hash)
+            // An indexed block without a header is what an interrupted write or rollback leaves.
+            let height_unknown = indexed_blockhashes
+                .iter()
+                .any(|hash| !headers_map.contains_key(hash));
+            let mut headers = HeaderList::new(headers_map, tip_hash);
+            if height_unknown {
+                headers.contest_all();
+            }
+            headers
         } else {
             HeaderList::empty()
         };
@@ -675,21 +683,24 @@ impl ChainQuery {
         // collate utxo funding/spending events by transaction
 
         let rows = iter
-            .map(|row| (row.get_txid(), row.key.txinfo, row.key.tx_position))
+            .map(|row| {
+                let height = row.key.confirmed_height;
+                (row.get_txid(), row.key.txinfo, row.key.tx_position, height)
+            })
             // We should make sure that each history entry should be unique
             // We check uniqueness against equality of these 3 things:
             // ("current txid", "the position in the inputs or outputs", "whether it's an input or output")
-            .unique_by(|(txid, info, _)| (*txid, info.get_vin_or_vout(), info.has_vin()))
-            .skip_while(|(txid, _, _)| {
+            .unique_by(|(txid, info, _, _)| (*txid, info.get_vin_or_vout(), info.has_vin()))
+            .skip_while(|(txid, _, _, _)| {
                 // skip until we reach the last_seen_txid
                 last_seen_txid.is_some_and(|last_seen_txid| last_seen_txid != txid)
             })
-            .skip_while(|(txid, _, _)| {
+            .skip_while(|(txid, _, _, _)| {
                 // skip the last_seen_txid itself
                 last_seen_txid == Some(txid)
             })
-            .filter_map(|(txid, info, tx_position)| {
-                self.tx_confirming_block(&txid)
+            .filter_map(|(txid, info, tx_position, height)| {
+                self.confirming_block_at(&txid, height)
                     .map(|b| (txid, info, b.height, b.time, tx_position))
             });
         let mut map: HashMap<Txid, TxHistorySummary> = HashMap::new();
@@ -850,7 +861,7 @@ impl ChainQuery {
                     None => 0,
                 })
                 .filter_map(move |row| {
-                    self.tx_confirming_block(&row.get_txid())
+                    self.confirming_block_at(&row.get_txid(), row.key.confirmed_height)
                         .map(|b| (row.get_txid(), b, row.get_tx_position()))
                 }),
             limit,
@@ -865,9 +876,10 @@ impl ChainQuery {
     fn _history_txids(&self, code: u8, hash: &[u8], limit: usize) -> Vec<(Txid, BlockId)> {
         let _timer = self.start_timer("history_txids");
         self.history_iter_scan(code, hash, 0)
-            .map(|row| TxHistoryRow::from_row(row).get_txid())
-            .unique()
-            .filter_map(|txid| self.tx_confirming_block(&txid).map(|b| (txid, b)))
+            .map(TxHistoryRow::from_row)
+            .map(|row| (row.get_txid(), row.key.confirmed_height))
+            .unique_by(|(txid, _)| *txid)
+            .filter_map(|(txid, height)| self.confirming_block_at(&txid, height).map(|b| (txid, b)))
             .take(limit)
             .collect()
     }
@@ -919,7 +931,7 @@ impl ChainQuery {
                     None => 0,
                 })
                 .filter_map(move |row| {
-                    self.tx_confirming_block(&row.get_txid())
+                    self.confirming_block_at(&row.get_txid(), row.key.confirmed_height)
                         .map(|b| (row.get_txid(), b, row.get_tx_position()))
                 }),
             limit,
@@ -999,7 +1011,7 @@ impl ChainQuery {
             .history_iter_scan(b'H', scripthash, start_height)
             .map(TxHistoryRow::from_row)
             .filter_map(|history| {
-                self.tx_confirming_block(&history.get_txid())
+                self.confirming_block_at(&history.get_txid(), history.key.confirmed_height)
                     // drop history entries that were previously confirmed in a re-orged block and later
                     // confirmed again at a different height
                     .filter(|blockid| blockid.height == history.key.confirmed_height as usize)
@@ -1082,7 +1094,7 @@ impl ChainQuery {
             .history_iter_scan(b'H', scripthash, start_height)
             .map(TxHistoryRow::from_row)
             .filter_map(|history| {
-                self.tx_confirming_block(&history.get_txid())
+                self.confirming_block_at(&history.get_txid(), history.key.confirmed_height)
                     // drop history entries that were previously confirmed in a re-orged block and later
                     // confirmed again at a different height
                     .filter(|blockid| blockid.height == history.key.confirmed_height as usize)
@@ -1300,6 +1312,21 @@ impl ChainQuery {
                 })
             })
     }
+
+    /// The block confirming a transaction with a history row at this height.
+    ///
+    /// The row alone proves it, unless the index may hold rows of another block at
+    /// that height. Looking up the transaction instead costs a disk read per row.
+    fn confirming_block_at(&self, txid: &Txid, height: u32) -> Option<BlockId> {
+        {
+            let headers = self.store.indexed_headers.read().unwrap();
+            if headers.is_uncontested(height as usize) {
+                return headers.header_by_height(height as usize).map(BlockId::from);
+            }
+        }
+        self.tx_confirming_block(txid)
+    }
+
     pub fn tx_confirming_block(&self, txid: &Txid) -> Option<BlockId> {
         let _timer = self.start_timer("tx_confirming_block");
         let headers = self.store.indexed_headers.read().unwrap();
