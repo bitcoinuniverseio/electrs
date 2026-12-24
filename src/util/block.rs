@@ -2,7 +2,7 @@ use crate::chain::{BlockHash, BlockHeader};
 use crate::errors::*;
 use crate::new_index::BlockEntry;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::iter::FromIterator;
 use std::slice;
@@ -62,10 +62,22 @@ impl fmt::Debug for HeaderEntry {
     }
 }
 
+/// Mainnet heights whose coinbase transaction also exists in another block (BIP 30).
+/// Their txid alone doesn't tell the two blocks apart.
+const DUPLICATE_COINBASE_HEIGHTS: [usize; 4] = [91_722, 91_812, 91_842, 91_880];
+
+/// Heights at which the index may hold rows of a block outside the best chain.
+enum ContestedHeights {
+    Known(HashSet<usize>),
+    /// The index holds a block whose height can't be told, so any height may be affected.
+    Unknown,
+}
+
 pub struct HeaderList {
     headers: Vec<HeaderEntry>,
     heights: HashMap<BlockHash, usize>,
     tip: BlockHash,
+    contested: ContestedHeights,
 }
 
 impl HeaderList {
@@ -74,6 +86,7 @@ impl HeaderList {
             headers: vec![],
             heights: HashMap::new(),
             tip: BlockHash::default(),
+            contested: ContestedHeights::Known(DUPLICATE_COINBASE_HEIGHTS.into()),
         }
     }
 
@@ -112,7 +125,53 @@ impl HeaderList {
 
         let mut headers = HeaderList::empty();
         headers.apply(headers.order(headers_chain));
+        headers.contest_leftovers(&headers_map);
         headers
+    }
+
+    /// Contest the height of every stored header that is not part of the best chain.
+    /// Such blocks remain after an interrupted update or rollback.
+    fn contest_leftovers(&mut self, leftovers: &HashMap<BlockHash, BlockHeader>) {
+        for header in leftovers.values() {
+            let mut above_parent = 1;
+            let mut parent = header.prev_blockhash;
+            let height = loop {
+                if let Some(height) = self.heights.get(&parent) {
+                    break Some(height + above_parent);
+                }
+                match leftovers.get(&parent) {
+                    Some(header) => parent = header.prev_blockhash,
+                    // Another genesis block, or a header whose parent is missing.
+                    None => break None,
+                }
+                above_parent += 1;
+            };
+            match height {
+                Some(height) => self.contest(height),
+                None => self.contest_all(),
+            }
+        }
+    }
+
+    fn contest(&mut self, height: usize) {
+        if let ContestedHeights::Known(heights) = &mut self.contested {
+            heights.insert(height);
+        }
+    }
+
+    /// Stop trusting heights: the index holds rows of a block without a known height.
+    pub fn contest_all(&mut self) {
+        warn!("blocks of unknown height in the index, confirmations are looked up one by one");
+        self.contested = ContestedHeights::Unknown;
+    }
+
+    /// Whether the best chain's block is the only one the index ever held at this
+    /// height. A history row at such a height is confirmed by that block.
+    pub fn is_uncontested(&self, height: usize) -> bool {
+        match &self.contested {
+            ContestedHeights::Known(heights) => !heights.contains(&height),
+            ContestedHeights::Unknown => false,
+        }
     }
 
     pub fn order(&self, new_headers: Vec<BlockHeader>) -> Vec<HeaderEntry> {
@@ -202,6 +261,11 @@ impl HeaderList {
             self.tip = *new_header.hash();
             self.headers.push(new_header);
             self.heights.insert(self.tip, height);
+        }
+        // The removed blocks' rows are deleted only after this, so their heights
+        // must be contested before anyone can read the new headers.
+        for header in &removed {
+            self.contest(header.height());
         }
         removed.reverse();
         (removed, reorged_tip)
@@ -333,5 +397,101 @@ impl BlockMeta {
                 .as_f64()
                 .chain_err(|| "weight not a number")? as u32,
         })
+    }
+}
+
+#[cfg(all(test, not(feature = "liquid")))]
+mod tests {
+    use super::*;
+
+    /// Headers on top of `parent`; `fork` keeps the hashes of two branches apart.
+    fn chain(parent: BlockHash, length: u32, fork: u32) -> Vec<BlockHeader> {
+        let mut prev_blockhash = parent;
+        (0..length)
+            .map(|nonce| {
+                let header = BlockHeader {
+                    version: 1,
+                    prev_blockhash,
+                    merkle_root: Default::default(),
+                    time: fork,
+                    bits: 0,
+                    nonce,
+                };
+                prev_blockhash = header.block_hash();
+                header
+            })
+            .collect()
+    }
+
+    fn by_hash<'a>(
+        headers: impl IntoIterator<Item = &'a BlockHeader>,
+    ) -> HashMap<BlockHash, BlockHeader> {
+        headers.into_iter().map(|h| (h.block_hash(), *h)).collect()
+    }
+
+    fn contested(list: &HeaderList, heights: std::ops::Range<usize>) -> Vec<usize> {
+        heights.filter(|h| !list.is_uncontested(*h)).collect()
+    }
+
+    #[test]
+    fn heights_of_a_single_chain_are_uncontested() {
+        let main = chain(BlockHash::default(), 6, 0);
+        let mut list = HeaderList::new(by_hash(&main[..4]), main[3].block_hash());
+        assert!(contested(&list, 0..10).is_empty());
+
+        list.apply(list.order(main[4..].to_vec()));
+        assert!(contested(&list, 0..10).is_empty());
+    }
+
+    #[test]
+    fn coinbases_that_exist_twice_are_contested() {
+        let list = HeaderList::empty();
+        assert_eq!(
+            contested(&list, 91_000..92_000),
+            DUPLICATE_COINBASE_HEIGHTS.to_vec()
+        );
+    }
+
+    #[test]
+    fn a_reorg_contests_the_replaced_heights() {
+        let main = chain(BlockHash::default(), 6, 0);
+        let fork = chain(main[3].block_hash(), 4, 1);
+        let mut list = HeaderList::new(by_hash(&main), main[5].block_hash());
+
+        let (removed, _) = list.apply(list.order(fork.clone()));
+        assert_eq!(removed.len(), 2);
+        assert_eq!(list.tip(), &fork[3].block_hash());
+        assert_eq!(contested(&list, 0..10), [4, 5]);
+    }
+
+    #[test]
+    fn stored_headers_outside_the_best_chain_contest_their_heights() {
+        let main = chain(BlockHash::default(), 6, 0);
+        let stale = chain(main[2].block_hash(), 2, 1);
+        let ahead = chain(main[5].block_hash(), 2, 2);
+        let stored = by_hash(main.iter().chain(&stale).chain(&ahead));
+
+        let list = HeaderList::new(stored, main[5].block_hash());
+        assert_eq!(contested(&list, 0..10), [3, 4, 6, 7]);
+    }
+
+    #[test]
+    fn a_header_without_a_parent_contests_every_height() {
+        let main = chain(BlockHash::default(), 3, 0);
+        let detached = chain(main[2].block_hash(), 2, 1);
+        let stored = by_hash(main.iter().chain(&detached[1..]));
+
+        // detached[0] is missing, so the height of detached[1] can't be told.
+        let list = HeaderList::new(stored, main[2].block_hash());
+        assert_eq!(contested(&list, 0..5), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_reorg_keeps_every_height_contested_once_unknown() {
+        let main = chain(BlockHash::default(), 4, 0);
+        let mut list = HeaderList::new(by_hash(&main), main[3].block_hash());
+        list.contest_all();
+        list.apply(list.order(chain(main[2].block_hash(), 2, 1)));
+        assert_eq!(contested(&list, 0..5), [0, 1, 2, 3, 4]);
     }
 }

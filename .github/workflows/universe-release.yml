@@ -1,0 +1,33 @@
+name: Universe release checks
+
+on:
+  pull_request:
+    branches:
+      - release/v3.3
+  push:
+    branches:
+      - release/v3.3
+
+permissions:
+  contents: read
+
+concurrency:
+  group: universe-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    if: github.repository == 'bitcoinuniverseio/electrs'
+    runs-on: [self-hosted, Linux, X64, universe]
+    timeout-minutes: 90
+    env:
+      RUSTUP_TOOLCHAIN: "1.87"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.87 --profile minimal --component rustfmt
+      - run: cargo fmt --all -- --check
+      - run: cargo test --locked --lib
+      - run: cargo build --locked --release --bin electrs
+      - run: sha256sum target/release/electrs
