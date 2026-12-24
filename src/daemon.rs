@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Lines, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use base64;
@@ -174,8 +175,6 @@ struct Connection {
     tx: TcpStream,
     rx: Lines<BufReader<TcpStream>>,
     cookie_getter: Arc<dyn CookieGetter>,
-    addr: SocketAddr,
-    signal: Waiter,
 }
 
 fn tcp_connect(addr: SocketAddr, signal: &Waiter) -> Result<TcpStream> {
@@ -206,13 +205,20 @@ impl Connection {
             tx: conn,
             rx: reader.lines(),
             cookie_getter,
-            addr,
-            signal,
         })
     }
 
-    fn reconnect(&self) -> Result<Connection> {
-        Connection::new(self.addr, self.cookie_getter.clone(), self.signal.clone())
+    /// Whether bitcoind has closed this connection while it was not in use.
+    fn closed_by_peer(&self) -> bool {
+        if self.tx.set_nonblocking(true).is_err() {
+            return true;
+        }
+        let waiting = self.tx.peek(&mut [0]);
+        if self.tx.set_nonblocking(false).is_err() {
+            return true;
+        }
+        // Nothing may arrive between two requests, so data also means it is unusable.
+        !matches!(waiting, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
     }
 
     fn send(&mut self, request: &str) -> Result<()> {
@@ -291,6 +297,62 @@ impl Connection {
     }
 }
 
+/// Connections to bitcoind kept by one `Daemon`. With a single one, every request
+/// waited for whichever large block somebody else was fetching.
+const CONNECTIONS: usize = 4;
+
+/// Connections are opened when first needed and replaced when they break.
+struct ConnectionPool {
+    slots: Vec<Mutex<Option<Connection>>>,
+    next: AtomicUsize,
+    addr: SocketAddr,
+    cookie_getter: Arc<dyn CookieGetter>,
+    signal: Waiter,
+}
+
+impl ConnectionPool {
+    fn new(addr: SocketAddr, cookie_getter: Arc<dyn CookieGetter>, signal: Waiter) -> Self {
+        ConnectionPool {
+            slots: (0..CONNECTIONS).map(|_| Mutex::new(None)).collect(),
+            next: AtomicUsize::new(0),
+            addr,
+            cookie_getter,
+            signal,
+        }
+    }
+
+    fn another(&self) -> Self {
+        Self::new(self.addr, self.cookie_getter.clone(), self.signal.clone())
+    }
+
+    /// A free slot, or the next one in turn when all are in use.
+    fn slot(&self) -> MutexGuard<'_, Option<Connection>> {
+        for slot in &self.slots {
+            if let Ok(guard) = slot.try_lock() {
+                return guard;
+            }
+        }
+        let turn = self.next.fetch_add(1, Ordering::Relaxed) % self.slots.len();
+        self.slots[turn].lock().unwrap_or_else(|poisoned| {
+            // The holder panicked, maybe in the middle of an answer.
+            let mut guard = poisoned.into_inner();
+            *guard = None;
+            guard
+        })
+    }
+
+    /// Sends one request and returns its answer. A connection that failed is dropped.
+    fn exchange(&self, slot: &mut Option<Connection>, request: &str) -> Result<String> {
+        let mut conn = match slot.take() {
+            Some(conn) if !conn.closed_by_peer() => conn,
+            _ => Connection::new(self.addr, self.cookie_getter.clone(), self.signal.clone())?,
+        };
+        let response = conn.send(request).and_then(|_| conn.recv())?;
+        *slot = Some(conn);
+        Ok(response)
+    }
+}
+
 struct Counter {
     value: Mutex<u64>,
 }
@@ -314,7 +376,7 @@ pub struct Daemon {
     blocks_dir: PathBuf,
     network: Network,
     magic: Option<u32>,
-    conn: Mutex<Connection>,
+    connections: ConnectionPool,
     message_id: Counter, // for monotonic JSONRPC 'id'
     signal: Waiter,
 
@@ -340,11 +402,7 @@ impl Daemon {
             blocks_dir,
             network,
             magic,
-            conn: Mutex::new(Connection::new(
-                daemon_rpc_addr,
-                cookie_getter,
-                signal.clone(),
-            )?),
+            connections: ConnectionPool::new(daemon_rpc_addr, cookie_getter, signal.clone()),
             message_id: Counter::new(),
             signal: signal.clone(),
             latency: metrics.histogram_vec(
@@ -404,7 +462,7 @@ impl Daemon {
             blocks_dir: self.blocks_dir.clone(),
             network: self.network,
             magic: self.magic,
-            conn: Mutex::new(self.conn.lock().unwrap().reconnect()?),
+            connections: self.connections.another(),
             message_id: Counter::new(),
             signal: self.signal.clone(),
             latency: self.latency.clone(),
@@ -428,14 +486,13 @@ impl Daemon {
     }
 
     fn call_jsonrpc(&self, method: &str, request: &Value) -> Result<Value> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut slot = self.connections.slot();
         let timer = self.latency.with_label_values(&[method]).start_timer();
         let request = request.to_string();
-        conn.send(&request)?;
         self.size
             .with_label_values(&[method, "send"])
             .observe(request.len() as f64);
-        let response = conn.recv()?;
+        let response = self.connections.exchange(&mut slot, &request)?;
         let result: Value = from_str(&response).chain_err(|| "invalid JSON")?;
         timer.observe_duration();
         self.size
@@ -504,8 +561,6 @@ impl Daemon {
                 Err(Error(ErrorKind::Connection(msg), _)) => {
                     warn!("reconnecting to bitcoind: {}", msg);
                     self.signal.wait(Duration::from_secs(3), false)?;
-                    let mut conn = self.conn.lock().unwrap();
-                    *conn = conn.reconnect()?;
                     continue;
                 }
                 result => return result,
@@ -771,5 +826,121 @@ impl Daemon {
 
         // from BTC/kB to sat/b
         Ok(relayfee * 100_000f64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    struct NoCookie;
+    impl CookieGetter for NoCookie {
+        fn get(&self) -> Result<Vec<u8>> {
+            Ok(b"user:password".to_vec())
+        }
+    }
+
+    fn read_request(reader: &mut BufReader<TcpStream>) -> Option<String> {
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            if let Some(value) = line.strip_prefix("Content-Length: ") {
+                length = value.trim().parse().unwrap();
+            }
+            if line.trim().is_empty() {
+                break;
+            }
+        }
+        let mut body = vec![0; length];
+        std::io::Read::read_exact(reader, &mut body).ok()?;
+        Some(String::from_utf8(body).unwrap())
+    }
+
+    /// Answers with the request itself. "slow" waits for `release`, "close" ends the
+    /// connection after its answer, "break" ends it in the middle of the answer.
+    fn echo_server(release: mpsc::Receiver<()>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let release = Arc::new(Mutex::new(release));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (mut stream, release) = (stream.unwrap(), release.clone());
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    while let Some(body) = read_request(&mut reader) {
+                        if body == "slow" {
+                            release.lock().unwrap().recv().unwrap();
+                        }
+                        let length = body.len() + 1 + usize::from(body == "break");
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}\n",
+                            length, body
+                        )
+                        .unwrap();
+                        if body == "close" || body == "break" {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    fn pool() -> (Arc<ConnectionPool>, mpsc::Sender<()>) {
+        let (release, wait) = mpsc::channel();
+        let pool = ConnectionPool::new(echo_server(wait), Arc::new(NoCookie), Waiter::start());
+        (Arc::new(pool), release)
+    }
+
+    fn ask(pool: &ConnectionPool, request: &str) -> Result<String> {
+        pool.exchange(&mut pool.slot(), request)
+    }
+
+    #[test]
+    fn a_slow_answer_does_not_hold_up_others() {
+        let (pool, release) = pool();
+        let slow = {
+            let pool = pool.clone();
+            std::thread::spawn(move || ask(&pool, "slow").unwrap())
+        };
+        while pool.slots[0].try_lock().is_ok() {
+            std::thread::yield_now();
+        }
+        for _ in 0..20 {
+            assert_eq!(ask(&pool, "quick").unwrap(), "quick");
+        }
+        release.send(()).unwrap();
+        assert_eq!(slow.join().unwrap(), "slow");
+    }
+
+    #[test]
+    fn a_connection_closed_between_requests_is_replaced() {
+        let (pool, _release) = pool();
+        let started = Instant::now();
+        for _ in 0..5 {
+            assert_eq!(ask(&pool, "close").unwrap(), "close");
+            // Give the end of the connection time to arrive.
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_connection_that_broke_is_not_used_again() {
+        let (pool, _release) = pool();
+        match ask(&pool, "break") {
+            Err(Error(ErrorKind::Connection(_), _)) => {}
+            other => panic!("expected a connection error, got {:?}", other),
+        }
+        assert!(pool.slots[0].lock().unwrap().is_none());
+        assert_eq!(ask(&pool, "quick").unwrap(), "quick");
     }
 }

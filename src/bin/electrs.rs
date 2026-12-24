@@ -62,10 +62,12 @@ fn run_server(config: Arc<Config>) -> Result<()> {
         &metrics,
     );
     let mut tip = indexer.update(&daemon)?;
+    // Queries get their own connections, so they cannot hold up new blocks.
+    let query_daemon = Arc::new(daemon.reconnect()?);
 
     let chain = Arc::new(ChainQuery::new(
         Arc::clone(&store),
-        Arc::clone(&daemon),
+        Arc::clone(&query_daemon),
         &config,
         &metrics,
     ));
@@ -98,7 +100,7 @@ fn run_server(config: Arc<Config>) -> Result<()> {
     let query = Arc::new(Query::new(
         Arc::clone(&chain),
         Arc::clone(&mempool),
-        Arc::clone(&daemon),
+        Arc::clone(&query_daemon),
         Arc::clone(&config),
         #[cfg(feature = "liquid")]
         asset_db,
