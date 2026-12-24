@@ -215,7 +215,11 @@ pub struct ChainQuery {
     light_mode: bool,
     duration: HistogramVec,
     network: Network,
+    /// Light mode reads these from bitcoind with the whole block; they never change.
+    block_metas: RwLock<HashMap<BlockHash, BlockMeta>>,
 }
+
+const MAX_BLOCK_METAS: usize = 100_000;
 
 #[derive(Debug, Clone)]
 pub enum Operation {
@@ -491,6 +495,7 @@ impl ChainQuery {
                 HistogramOpts::new("query_duration", "Index query duration (in seconds)"),
                 &["name"],
             ),
+            block_metas: RwLock::new(HashMap::new()),
         }
     }
 
@@ -557,8 +562,17 @@ impl ChainQuery {
         let _timer = self.start_timer("get_block_meta");
 
         if self.light_mode {
+            if let Some(meta) = self.block_metas.read().unwrap().get(hash) {
+                return Some(meta.clone());
+            }
             let blockinfo = self.daemon.getblock_raw(hash, 1).ok()?;
-            Some(serde_json::from_value(blockinfo).unwrap())
+            let meta: BlockMeta = serde_json::from_value(blockinfo).unwrap();
+            let mut metas = self.block_metas.write().unwrap();
+            if metas.len() >= MAX_BLOCK_METAS {
+                metas.clear();
+            }
+            metas.insert(*hash, meta.clone());
+            Some(meta)
         } else {
             self.store
                 .txstore_db

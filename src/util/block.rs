@@ -354,7 +354,7 @@ impl BlockStatus {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct BlockMeta {
     #[serde(alias = "nTx")]
     pub tx_count: u32,
