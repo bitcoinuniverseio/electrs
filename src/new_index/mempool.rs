@@ -9,7 +9,8 @@ use elements::{encode::serialize, AssetId};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::iter::FromIterator;
 use std::ops::Bound::{Excluded, Unbounded};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::chain::{deserialize, Network, OutPoint, Transaction, TxOut, Txid};
@@ -26,6 +27,11 @@ use crate::util::{extract_tx_prevouts, full_hash, has_prevout, is_spendable, Byt
 
 #[cfg(feature = "liquid")]
 use crate::elements::asset;
+
+/// How many transactions are requested from the daemon at once.
+const FETCH_CHUNK: usize = 2_000;
+/// How many of those requests may wait at the same time.
+const FETCH_THREADS: usize = 4;
 
 pub struct Mempool {
     chain: Arc<ChainQuery>,
@@ -414,18 +420,20 @@ impl Mempool {
         // [LOCK] Write lock is released at the end of the call to remove().
         mempool.write().unwrap().remove(txids_to_remove);
 
-        // 4. Download the new transactions from the daemon's mempool
-        // [LOCK] No lock taken, waiting for RPC response.
-        let txs_to_add = daemon
-            .gettransactions(&txids_to_add)
-            .chain_err(|| format!("failed to get {} transactions", txids_to_add.len()))?;
+        // 4. Download the new transactions from the daemon's mempool, and the
+        // confirmed outputs they spend from the index.
+        // [LOCK] Takes read lock only to get the chain. Nothing is locked while waiting.
+        let chain = Arc::clone(&mempool.read().unwrap().chain);
+        let (txs_to_add, confirmed_txos) =
+            fetch_with_prevouts(&txids_to_add, &all_txids, daemon, &chain)
+                .chain_err(|| format!("failed to get {} transactions", txids_to_add.len()))?;
 
-        // 4. Update local mempool to match daemon's state
+        // 5. Update local mempool to match daemon's state
         // [LOCK] Takes Write lock for whole scope.
         {
             let mut mempool = mempool.write().unwrap();
             // Add new transactions
-            if txs_to_add.len() > mempool.add(txs_to_add) {
+            if txs_to_add.len() > mempool.add(txs_to_add, confirmed_txos) {
                 debug!("Mempool update added less transactions than expected");
             }
 
@@ -452,7 +460,7 @@ impl Mempool {
     pub fn add_by_txid(&mut self, daemon: &Daemon, txid: &Txid) -> Result<()> {
         if !self.txstore.contains_key(txid) {
             if let Ok(tx) = daemon.getmempooltx(txid) {
-                if self.add(vec![tx]) == 0 {
+                if self.add(vec![tx], HashMap::new()) == 0 {
                     return Err(format!(
                         "Unable to add {txid} to mempool likely due to missing parents."
                     )
@@ -465,9 +473,11 @@ impl Mempool {
 
     /// Add transactions to the mempool.
     ///
+    /// `known_txos` are outputs already read from the index. The others are looked up here.
+    ///
     /// The return value is the number of transactions processed.
     #[must_use = "Must deal with [[input vec's length]] > [[result]]."]
-    fn add(&mut self, txs: Vec<Transaction>) -> usize {
+    fn add(&mut self, txs: Vec<Transaction>, known_txos: HashMap<OutPoint, TxOut>) -> usize {
         self.delta
             .with_label_values(&["add"])
             .observe(txs.len() as f64);
@@ -491,7 +501,10 @@ impl Mempool {
         }
 
         // Phase 2: index history and spend edges (some txos can be missing)
-        let txos = self.lookup_txos(&self.get_prevouts(&txids));
+        let mut missing = self.get_prevouts(&txids);
+        missing.retain(|outpoint| !known_txos.contains_key(outpoint));
+        let mut txos = known_txos;
+        txos.extend(self.lookup_txos(&missing));
 
         // Count how many transactions were actually processed.
         let mut processed_count = 0;
@@ -607,25 +620,30 @@ impl Mempool {
             .with_label_values(&["lookup_txos"])
             .start_timer();
 
-        let confirmed_txos = self.chain.lookup_avail_txos(outpoints);
-
-        let mempool_txos = outpoints
-            .iter()
-            .filter(|outpoint| !confirmed_txos.contains_key(outpoint))
-            .flat_map(|outpoint| {
-                self.txstore
-                    .get(&outpoint.txid)
-                    .and_then(|tx| tx.output.get(outpoint.vout as usize).cloned())
-                    .map(|txout| (*outpoint, txout))
-                    .or_else(|| {
-                        warn!("missing outpoint {:?}", outpoint);
-                        None
-                    })
-            })
-            .collect::<HashMap<OutPoint, TxOut>>();
-
-        let mut txos = confirmed_txos;
-        txos.extend(mempool_txos);
+        // The txid fixes the outputs, so those of a mempool transaction need no disk read.
+        let mut txos = HashMap::with_capacity(outpoints.len());
+        let mut others = BTreeSet::new();
+        for outpoint in outpoints {
+            match self
+                .txstore
+                .get(&outpoint.txid)
+                .and_then(|tx| tx.output.get(outpoint.vout as usize))
+            {
+                Some(txout) => {
+                    txos.insert(*outpoint, txout.clone());
+                }
+                None => {
+                    others.insert(*outpoint);
+                }
+            }
+        }
+        if !others.is_empty() {
+            let confirmed = self.chain.lookup_avail_txos(&others);
+            for outpoint in others.iter().filter(|o| !confirmed.contains_key(o)) {
+                warn!("missing outpoint {:?}", outpoint);
+            }
+            txos.extend(confirmed);
+        }
         txos
     }
 
@@ -692,6 +710,132 @@ impl Mempool {
             .map_or_else(std::vec::Vec::new, |entries| {
                 self._history(entries, None, limit)
             })
+    }
+}
+
+type Fetched = (Vec<Transaction>, HashMap<OutPoint, TxOut>);
+
+/// Download transactions, and read the confirmed outputs they spend from the index.
+///
+/// At the start this is the whole mempool. One request for all of it, followed by
+/// all lookups, took minutes. In parts, the lookups run while other parts load.
+/// An output of a transaction in `mempool_txids` is left out: `Mempool::add` finds
+/// it without the disk.
+fn fetch_with_prevouts(
+    txids: &[&Txid],
+    mempool_txids: &HashSet<Txid>,
+    daemon: &Daemon,
+    chain: &ChainQuery,
+) -> Result<Fetched> {
+    let one_lookup = Mutex::new(()); // each lookup already reads with many threads
+    in_parts(txids, FETCH_CHUNK, FETCH_THREADS, |part| {
+        let txs = daemon.gettransactions(part)?;
+        let prevouts: BTreeSet<OutPoint> = txs
+            .iter()
+            .flat_map(|tx| tx.input.iter())
+            .filter(|txin| has_prevout(txin))
+            .map(|txin| txin.previous_output)
+            .filter(|outpoint| !mempool_txids.contains(&outpoint.txid))
+            .collect();
+        if prevouts.is_empty() {
+            return Ok((txs, HashMap::new()));
+        }
+        let _one = one_lookup.lock().unwrap();
+        Ok((txs, chain.lookup_avail_txos(&prevouts)))
+    })
+    .map(|parts| {
+        let mut all: Fetched = Default::default();
+        for (txs, txos) in parts {
+            all.0.extend(txs);
+            all.1.extend(txos);
+        }
+        all
+    })
+}
+
+/// Run `work` on parts of `items` with a few threads. The results keep the order of
+/// the parts. After an error no further part is started, and the error is returned.
+fn in_parts<T: Sync, R: Send>(
+    items: &[T],
+    size: usize,
+    threads: usize,
+    work: impl Fn(&[T]) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    let parts: Vec<&[T]> = items.chunks(size).collect();
+    if parts.len() <= 1 {
+        return parts.into_iter().map(work).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<Result<R>>>> =
+        Mutex::new(std::iter::repeat_with(|| None).take(parts.len()).collect());
+    std::thread::scope(|scope| {
+        for _ in 0..threads.min(parts.len()) {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(part) = parts.get(index) else { break };
+                let result = work(part);
+                if result.is_err() {
+                    next.store(parts.len(), Ordering::Relaxed);
+                }
+                results.lock().unwrap()[index] = Some(result);
+            });
+        }
+    });
+    // Parts are started in order, so an error comes before any part left out.
+    results
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::in_parts;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[test]
+    fn parts_keep_their_order_and_overlap() {
+        let items: Vec<usize> = (0..95).collect();
+        let (running, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let parts = in_parts(&items, 10, 4, |part| {
+            most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(30 - part[0] as u64 / 10 * 3));
+            running.fetch_sub(1, Ordering::SeqCst);
+            Ok(part.to_vec())
+        })
+        .unwrap();
+        assert_eq!(parts.len(), 10);
+        assert_eq!(parts.concat(), items);
+        assert_eq!(most.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn an_error_is_returned_and_stops_the_rest() {
+        let items: Vec<usize> = (0..1000).collect();
+        let started = AtomicUsize::new(0);
+        let result = in_parts(&items, 1, 4, |part| {
+            started.fetch_add(1, Ordering::SeqCst);
+            if part[0] == 5 {
+                bail!("no answer for {}", part[0]);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            Ok(part[0])
+        });
+        assert_eq!(result.unwrap_err().to_string(), "no answer for 5");
+        assert!(started.load(Ordering::SeqCst) < 20);
+    }
+
+    #[test]
+    fn nothing_to_do_and_a_single_part() {
+        assert!(in_parts(&[] as &[u8], 10, 4, |_| Ok(()))
+            .unwrap()
+            .is_empty());
+        let here = std::thread::current().id();
+        let thread = in_parts(&[1, 2], 10, 4, |_| Ok(std::thread::current().id())).unwrap();
+        assert_eq!(thread, vec![here]);
     }
 }
 
