@@ -335,6 +335,22 @@ impl Indexer {
         let tip = daemon.getbestblockhash()?;
         let new_headers = self.get_new_headers(&daemon, &tip)?;
 
+        // The node can stand on a block below the indexed tip: it has taken
+        // blocks back and has no replacement yet, or it was restarted from an
+        // older state. There is nothing to index then. The rollback needs the
+        // replacement blocks, so keep the state and let the caller ask again.
+        if new_headers.is_empty() {
+            let headers = self.store.indexed_headers.read().unwrap();
+            if let Some(height) = headers.height_below_tip(&tip) {
+                warn!(
+                    "the node is at height {}, below the indexed height {}; waiting for new blocks",
+                    height,
+                    headers.len() - 1
+                );
+                return Ok(*headers.tip());
+            }
+        }
+
         // Must rollback blocks before rolling forward
         let headers_len = {
             let mut headers = self.store.indexed_headers.write().unwrap();
