@@ -196,7 +196,10 @@ impl Connection {
         cookie_getter: Arc<dyn CookieGetter>,
         signal: Waiter,
     ) -> Result<Connection> {
-        let conn = tcp_connect(addr, &signal)?;
+        Self::over(tcp_connect(addr, &signal)?, cookie_getter)
+    }
+
+    fn over(conn: TcpStream, cookie_getter: Arc<dyn CookieGetter>) -> Result<Connection> {
         let reader = BufReader::new(
             conn.try_clone()
                 .chain_err(|| format!("failed to clone {:?}", conn))?,
@@ -351,6 +354,26 @@ impl ConnectionPool {
         *slot = Some(conn);
         Ok(response)
     }
+
+    /// Like `exchange`, for requests that must reach the node once at most. It does
+    /// not wait for a node that is away, because the request would go out later,
+    /// when nobody expects it any more.
+    fn exchange_once(&self, slot: &mut Option<Connection>, request: &str) -> Result<String> {
+        let mut conn = match slot.take() {
+            Some(conn) if !conn.closed_by_peer() => conn,
+            _ => TcpStream::connect(self.addr)
+                .map_err(|e| Error::from(e.to_string()))
+                .and_then(|conn| Connection::over(conn, self.cookie_getter.clone()))
+                .map_err(|e| ErrorKind::NothingSent(e.to_string()))?,
+        };
+        let response = conn
+            .send(request)
+            .and_then(|_| conn.recv())
+            // The caller says what a missing answer means.
+            .map_err(|e| Error::from(e.to_string()))?;
+        *slot = Some(conn);
+        Ok(response)
+    }
 }
 
 struct Counter {
@@ -485,14 +508,18 @@ impl Daemon {
         self.magic.unwrap_or_else(|| self.network.magic())
     }
 
-    fn call_jsonrpc(&self, method: &str, request: &Value) -> Result<Value> {
+    fn call_jsonrpc(&self, method: &str, request: &Value, once: bool) -> Result<Value> {
         let mut slot = self.connections.slot();
         let timer = self.latency.with_label_values(&[method]).start_timer();
         let request = request.to_string();
         self.size
             .with_label_values(&[method, "send"])
             .observe(request.len() as f64);
-        let response = self.connections.exchange(&mut slot, &request)?;
+        let response = if once {
+            self.connections.exchange_once(&mut slot, &request)?
+        } else {
+            self.connections.exchange(&mut slot, &request)?
+        };
         let result: Value = from_str(&response).chain_err(|| "invalid JSON")?;
         timer.observe_duration();
         self.size
@@ -520,7 +547,7 @@ impl Daemon {
 
         for chunk in &chunks {
             let reqs = chunk.collect();
-            let mut replies = self.call_jsonrpc(method, &reqs)?;
+            let mut replies = self.call_jsonrpc(method, &reqs, false)?;
             if let Some(replies_vec) = replies.as_array_mut() {
                 for reply in replies_vec {
                     n += 1;
@@ -572,6 +599,26 @@ impl Daemon {
         let mut values = self.retry_request_batch(method, &[params], 0.0)?;
         assert_eq!(values.len(), 1);
         Ok(values.remove(0))
+    }
+
+    /// For transactions on their way out. A lost answer does not mean that the node
+    /// has not accepted them, so they are never sent a second time.
+    fn request_once(&self, method: &str, params: Value) -> Result<Value> {
+        let id = self.message_id.next();
+        let request = json!({"method": method, "params": params, "id": id});
+        let reply = match self.call_jsonrpc(method, &request, true) {
+            Err(e) if !matches!(e.kind(), ErrorKind::NothingSent(_)) => {
+                bail!(ErrorKind::SendUnclear(e.to_string()))
+            }
+            reply => reply?,
+        };
+        let refused = !reply["error"].is_null();
+        parse_jsonrpc_reply(reply, method, id).map_err(|e| match e.kind() {
+            // The node is still starting and has not looked at the transaction.
+            ErrorKind::Connection(msg) => ErrorKind::NothingSent(msg.clone()).into(),
+            _ if refused => e,
+            _ => ErrorKind::SendUnclear(e.to_string()).into(),
+        })
     }
 
     fn requests(&self, method: &str, params_list: &[Value]) -> Result<Vec<Value>> {
@@ -689,7 +736,7 @@ impl Daemon {
     }
 
     pub fn broadcast_raw(&self, txhex: &str) -> Result<Txid> {
-        let txid = self.request("sendrawtransaction", json!([txhex]))?;
+        let txid = self.request_once("sendrawtransaction", json!([txhex]))?;
         Txid::from_hex(txid.as_str().chain_err(|| "non-string txid")?)
             .chain_err(|| "failed to parse txid")
     }
@@ -722,7 +769,7 @@ impl Daemon {
             (None, Some(burn)) => json!([txhex, null, format!("{:.8}", burn)]),
             (None, None) => json!([txhex]),
         };
-        let result = self.request("submitpackage", params)?;
+        let result = self.request_once("submitpackage", params)?;
         serde_json::from_value::<SubmitPackageResult>(result)
             .chain_err(|| "invalid submitpackage reply")
     }
@@ -931,6 +978,47 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_request_that_goes_out_once_is_never_repeated() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen, requests) = mpsc::channel();
+        std::thread::spawn(move || {
+            // Reads every request, and ends the connection without an answer.
+            for stream in listener.incoming() {
+                let mut reader = BufReader::new(stream.unwrap());
+                if let Some(body) = read_request(&mut reader) {
+                    seen.send(body).unwrap();
+                }
+            }
+        });
+        let pool = ConnectionPool::new(addr, Arc::new(NoCookie), Waiter::start());
+        let answer = pool.exchange_once(&mut pool.slot(), "send");
+        assert!(!matches!(
+            answer.unwrap_err().kind(),
+            ErrorKind::NothingSent(_)
+        ));
+        assert_eq!(requests.recv().unwrap(), "send");
+        assert!(requests.recv_timeout(Duration::from_secs(4)).is_err());
+        assert!(pool.slots[0].lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_request_that_goes_out_once_does_not_wait_for_the_node() {
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let pool = ConnectionPool::new(addr, Arc::new(NoCookie), Waiter::start());
+        let started = Instant::now();
+        let answer = pool.exchange_once(&mut pool.slot(), "send");
+        assert!(matches!(
+            answer.unwrap_err().kind(),
+            ErrorKind::NothingSent(_)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
