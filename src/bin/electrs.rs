@@ -145,8 +145,8 @@ fn run_server(config: Arc<Config>) -> Result<()> {
         // Index new blocks
         let current_tip = daemon.getbestblockhash()?;
         if current_tip != tip {
-            indexer.update(&daemon)?;
-            tip = current_tip;
+            // The indexed tip, which is not the node's while the node is behind.
+            tip = indexer.update(&daemon)?;
         };
 
         // Update mempool

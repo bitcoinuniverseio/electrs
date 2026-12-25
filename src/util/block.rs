@@ -281,6 +281,13 @@ impl HeaderList {
         }
     }
 
+    /// The height of a block in this chain, if it is not the tip.
+    pub fn height_below_tip(&self, blockhash: &BlockHash) -> Option<usize> {
+        self.header_by_blockhash(blockhash)
+            .map(HeaderEntry::height)
+            .filter(|height| height + 1 < self.headers.len())
+    }
+
     pub fn header_by_height(&self, height: usize) -> Option<&HeaderEntry> {
         self.headers.get(height).inspect(|entry| {
             assert_eq!(entry.height(), height);
@@ -450,6 +457,21 @@ mod tests {
             contested(&list, 91_000..92_000),
             DUPLICATE_COINBASE_HEIGHTS.to_vec()
         );
+    }
+
+    #[test]
+    fn only_blocks_under_the_tip_are_below_it() {
+        let main = chain(BlockHash::default(), 6, 0);
+        let fork = chain(main[3].block_hash(), 3, 1);
+        let mut list = HeaderList::new(by_hash(&main), main[5].block_hash());
+        assert_eq!(list.height_below_tip(&main[4].block_hash()), Some(4));
+        assert_eq!(list.height_below_tip(&main[5].block_hash()), None);
+        assert_eq!(list.height_below_tip(&fork[0].block_hash()), None);
+
+        // a replaced block is not in the chain any more
+        list.apply(list.order(fork));
+        assert_eq!(list.height_below_tip(&main[4].block_hash()), None);
+        assert_eq!(list.height_below_tip(&main[3].block_hash()), Some(3));
     }
 
     #[test]
