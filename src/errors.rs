@@ -31,8 +31,8 @@ error_chain! {
         }
 
         NothingSent(msg: String) {
-            description("The node cannot be reached. Nothing was sent.")
-            display("The node cannot be reached. Nothing was sent. ({})", msg)
+            description("The node did not take the request. Nothing was sent.")
+            display("The node did not take the request. Nothing was sent. ({})", msg)
         }
 
         SendUnclear(msg: String) {

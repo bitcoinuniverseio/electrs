@@ -174,6 +174,8 @@ pub trait CookieGetter: Send + Sync {
 struct Connection {
     tx: TcpStream,
     rx: Lines<BufReader<TcpStream>>,
+    /// The last answer was 401 or 403, so the request was turned away unread.
+    turned_away: bool,
     cookie_getter: Arc<dyn CookieGetter>,
 }
 
@@ -207,6 +209,7 @@ impl Connection {
         Ok(Connection {
             tx: conn,
             rx: reader.lines(),
+            turned_away: false,
             cookie_getter,
         })
     }
@@ -248,6 +251,8 @@ impl Connection {
                 ErrorKind::Connection("disconnected from daemon while receiving".to_owned())
             })?
             .chain_err(|| ErrorKind::Connection("failed to read status".to_owned()))?;
+        self.turned_away =
+            status.starts_with("HTTP/1.1 401 ") || status.starts_with("HTTP/1.1 403 ");
         let mut headers = HashMap::new();
         for line in iter {
             let line = line.chain_err(|| ErrorKind::Connection("failed to read".to_owned()))?;
@@ -366,11 +371,12 @@ impl ConnectionPool {
                 .and_then(|conn| Connection::over(conn, self.cookie_getter.clone()))
                 .map_err(|e| ErrorKind::NothingSent(e.to_string()))?,
         };
-        let response = conn
-            .send(request)
-            .and_then(|_| conn.recv())
+        let response = match conn.send(request).and_then(|_| conn.recv()) {
+            Ok(response) => response,
+            Err(e) if conn.turned_away => bail!(ErrorKind::NothingSent(e.to_string())),
             // The caller says what a missing answer means.
-            .map_err(|e| Error::from(e.to_string()))?;
+            Err(e) => bail!(e.to_string()),
+        };
         *slot = Some(conn);
         Ok(response)
     }
