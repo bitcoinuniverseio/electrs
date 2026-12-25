@@ -25,6 +25,11 @@ error_chain! {
             display("Too many history transactions (>{}). Contact support to raise limits.", limit)
         }
 
+        AddressReadUnfinished(height: usize) {
+            description("The address history is still being read. Try again.")
+            display("The address history is still being read (done up to block {}). Try again.", height)
+        }
+
         #[cfg(feature = "electrum-discovery")]
         ElectrumClient(e: electrum_client::Error) {
             description("Electrum client error")

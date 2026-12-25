@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use stderrlog;
 
 use crate::chain::Network;
@@ -55,6 +56,7 @@ pub struct Config {
     pub precache_scripts: Option<String>,
     pub precache_threads: usize,
     pub utxos_limit: usize,
+    pub address_read_time_limit: Option<Duration>,
     pub electrum_txs_limit: usize,
     pub electrum_banner: String,
     pub mempool_backlog_stats_ttl: u64,
@@ -213,6 +215,12 @@ impl Config {
                     .long("precache-threads")
                     .help("Non-zero number of threads to use for precache threadpool. [default: 4 * CORE_COUNT]")
                     .takes_value(true)
+            )
+            .arg(
+                Arg::with_name("address_read_time_limit_ms")
+                    .long("address-read-time-limit-ms")
+                    .help("Stop reading an address history for one request after this time, keep the progress and answer 504. Set it above the time limit of the callers, so that their own fallback still works. 0 means no limit.")
+                    .default_value("0")
             )
             .arg(
                 Arg::with_name("utxos_limit")
@@ -516,6 +524,10 @@ impl Config {
             daemon_rpc_addr,
             cookie,
             utxos_limit: value_t_or_exit!(m, "utxos_limit", usize),
+            address_read_time_limit: match value_t_or_exit!(m, "address_read_time_limit_ms", u64) {
+                0 => None,
+                ms => Some(Duration::from_millis(ms)),
+            },
             electrum_rpc_addr,
             electrum_txs_limit: value_t_or_exit!(m, "electrum_txs_limit", usize),
             electrum_banner,

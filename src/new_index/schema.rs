@@ -18,6 +18,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::convert::TryInto;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use crate::chain::{
     BlockHash, BlockHeader, Network, OutPoint, Script, Transaction, TxOut, Txid, Value,
@@ -40,6 +41,47 @@ use crate::elements::{asset, peg};
 use super::{db::ReverseScanGroupIterator, fetch::bitcoind_sequential_fetcher};
 
 const MIN_HISTORY_ITEMS_TO_CACHE: usize = 100;
+
+/// Whether an unfinished read up to `height` may replace the stored progress.
+/// Two requests can read the same address at once, and the slower one must not
+/// take back what the faster one has stored. A height is `None` if the block
+/// is not in the best chain; such progress is worth nothing.
+fn is_newer(height: Option<usize>, stored: Option<usize>) -> bool {
+    match (height, stored) {
+        (Some(height), Some(stored)) => height > stored,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
+/// Ends a long read of an address history between two blocks.
+///
+/// A request runs to its end even after its caller has left. Without a limit,
+/// one address with a very long history keeps a disk busy for hours. The part
+/// read so far is complete up to its last block, so it is stored like a
+/// finished read and the next request goes on from there.
+struct ReadLimit {
+    started: Instant,
+    limit: Option<Duration>,
+}
+
+impl ReadLimit {
+    fn new(limit: Option<Duration>) -> Self {
+        ReadLimit {
+            started: Instant::now(),
+            limit,
+        }
+    }
+
+    /// True if the read has to end before the rows of block `next`.
+    /// The first block is always read, so every request makes progress.
+    fn ends_before(&self, last: Option<&BlockHash>, next: &BlockHash) -> bool {
+        match (self.limit, last) {
+            (Some(limit), Some(last)) => last != next && self.started.elapsed() >= limit,
+            _ => false,
+        }
+    }
+}
 
 pub struct Store {
     // TODO: should be column families
@@ -173,8 +215,10 @@ impl ScriptStats {
         && self.spent_txo_sum <= self.funded_txo_sum
         // If funded and spent txos are equal (0 balance)
         // Then funded and spent coins must be equal (0 balance)
-        && (self.funded_txo_count == self.spent_txo_count)
-            == (self.funded_txo_sum == self.spent_txo_sum)
+        // The reverse does not hold: unspent outputs can be worth 0. Rejecting
+        // them would discard the progress of a limited read on every request.
+        && (self.funded_txo_count != self.spent_txo_count
+            || self.funded_txo_sum == self.spent_txo_sum)
     }
 }
 
@@ -955,8 +999,15 @@ impl ChainQuery {
     }
 
     // TODO: avoid duplication with stats/stats_delta?
-    pub fn utxo(&self, scripthash: &[u8], limit: usize, flush: DBFlush) -> Result<Vec<Utxo>> {
+    pub fn utxo(
+        &self,
+        scripthash: &[u8],
+        limit: usize,
+        flush: DBFlush,
+        time_limit: Option<Duration>,
+    ) -> Result<Vec<Utxo>> {
         let _timer = self.start_timer("utxo");
+        let read_limit = ReadLimit::new(time_limit);
 
         // get the last known utxo set and the blockhash it was updated for.
         // invalidates the cache if the block was orphaned.
@@ -973,19 +1024,37 @@ impl ChainQuery {
         let had_cache = cache.is_some();
 
         // update utxo set with new transactions since
-        let (newutxos, lastblock, processed_items) = cache.map_or_else(
-            || self.utxo_delta(scripthash, HashMap::new(), 0, limit),
-            |(oldutxos, blockheight)| self.utxo_delta(scripthash, oldutxos, blockheight + 1, limit),
+        let (newutxos, lastblock, processed_items, finished) = cache.map_or_else(
+            || self.utxo_delta(scripthash, HashMap::new(), 0, limit, &read_limit),
+            |(oldutxos, blockheight)| {
+                self.utxo_delta(scripthash, oldutxos, blockheight + 1, limit, &read_limit)
+            },
         )?;
 
         // save updated utxo set to cache
         if let Some(lastblock) = lastblock {
-            if had_cache || processed_items > MIN_HISTORY_ITEMS_TO_CACHE {
+            let store = if finished {
+                had_cache || processed_items > MIN_HISTORY_ITEMS_TO_CACHE
+            } else {
+                let cached = self
+                    .store
+                    .cache_db
+                    .get(&UtxoCacheRow::key(scripthash))
+                    .map(|c| bincode_util::deserialize_little::<(CachedUtxoMap, BlockHash)>(&c))
+                    .and_then(|row| row.ok())
+                    .and_then(|(_, hash)| self.height_by_hash(&hash));
+                is_newer(self.height_by_hash(&lastblock), cached)
+            };
+            if store {
                 self.store.cache_db.write(
                     vec![UtxoCacheRow::new(scripthash, &newutxos, &lastblock).into_row()],
                     flush,
                 );
             }
+        }
+
+        if !finished {
+            bail!(self.unfinished(lastblock.as_ref()))
         }
 
         // format as Utxo objects
@@ -1021,7 +1090,8 @@ impl ChainQuery {
         init_utxos: UtxoMap,
         start_height: usize,
         limit: usize,
-    ) -> Result<(UtxoMap, Option<BlockHash>, usize)> {
+        read_limit: &ReadLimit,
+    ) -> Result<(UtxoMap, Option<BlockHash>, usize, bool)> {
         let _timer = self.start_timer("utxo_delta");
         let history_iter = self
             .history_iter_scan(b'H', scripthash, start_height)
@@ -1039,6 +1109,9 @@ impl ChainQuery {
         let mut lastblock = None;
 
         for (history, blockid) in history_iter {
+            if read_limit.ends_before(lastblock.as_ref(), &blockid.hash) {
+                return Ok((utxos, lastblock, processed_items, false));
+            }
             processed_items += 1;
             lastblock = Some(blockid.hash);
 
@@ -1060,11 +1133,25 @@ impl ChainQuery {
             }
         }
 
-        Ok((utxos, lastblock, processed_items))
+        Ok((utxos, lastblock, processed_items, true))
     }
 
-    pub fn stats(&self, scripthash: &[u8], flush: DBFlush) -> ScriptStats {
+    fn unfinished(&self, lastblock: Option<&BlockHash>) -> ErrorKind {
+        ErrorKind::AddressReadUnfinished(
+            lastblock
+                .and_then(|hash| self.height_by_hash(hash))
+                .unwrap_or(0),
+        )
+    }
+
+    pub fn stats(
+        &self,
+        scripthash: &[u8],
+        flush: DBFlush,
+        time_limit: Option<Duration>,
+    ) -> Result<ScriptStats> {
         let _timer = self.start_timer("stats");
+        let read_limit = ReadLimit::new(time_limit);
 
         // get the last known stats and the blockhash they are updated for.
         // invalidates the cache if the block was orphaned or if values are out of sync.
@@ -1081,14 +1168,29 @@ impl ChainQuery {
             });
 
         // update stats with new transactions since
-        let (newstats, lastblock) = cache.map_or_else(
-            || self.stats_delta(scripthash, ScriptStats::default(), 0),
-            |(oldstats, blockheight)| self.stats_delta(scripthash, oldstats, blockheight + 1),
+        let (newstats, lastblock, finished) = cache.map_or_else(
+            || self.stats_delta(scripthash, ScriptStats::default(), 0, &read_limit),
+            |(oldstats, blockheight)| {
+                self.stats_delta(scripthash, oldstats, blockheight + 1, &read_limit)
+            },
         );
 
         // save updated stats to cache
         if let Some(lastblock) = lastblock {
-            if newstats.funded_txo_count + newstats.spent_txo_count > MIN_HISTORY_ITEMS_TO_CACHE {
+            let store = if finished {
+                newstats.funded_txo_count + newstats.spent_txo_count > MIN_HISTORY_ITEMS_TO_CACHE
+            } else {
+                let cached = self
+                    .store
+                    .cache_db
+                    .get(&StatsCacheRow::key(scripthash))
+                    .map(|c| bincode_util::deserialize_little::<(ScriptStats, BlockHash)>(&c))
+                    .and_then(|row| row.ok())
+                    .filter(|(stats, _)| stats.is_sane())
+                    .and_then(|(_, hash)| self.height_by_hash(&hash));
+                is_newer(self.height_by_hash(&lastblock), cached)
+            };
+            if store {
                 self.store.cache_db.write(
                     vec![StatsCacheRow::new(scripthash, &newstats, &lastblock).into_row()],
                     flush,
@@ -1096,7 +1198,11 @@ impl ChainQuery {
             }
         }
 
-        newstats
+        if !finished {
+            bail!(self.unfinished(lastblock.as_ref()))
+        }
+
+        Ok(newstats)
     }
 
     fn stats_delta(
@@ -1104,7 +1210,8 @@ impl ChainQuery {
         scripthash: &[u8],
         init_stats: ScriptStats,
         start_height: usize,
-    ) -> (ScriptStats, Option<BlockHash>) {
+        read_limit: &ReadLimit,
+    ) -> (ScriptStats, Option<BlockHash>, bool) {
         let _timer = self.start_timer("stats_delta"); // TODO: measure also the number of txns processed.
         let history_iter = self
             .history_iter_scan(b'H', scripthash, start_height)
@@ -1122,6 +1229,9 @@ impl ChainQuery {
         let mut lastblock = None;
 
         for (history, blockid) in history_iter {
+            if read_limit.ends_before(lastblock.as_ref(), &blockid.hash) {
+                return (stats, lastblock, false);
+            }
             if lastblock != Some(blockid.hash) {
                 seen_txids.clear();
             }
@@ -1163,7 +1273,7 @@ impl ChainQuery {
             lastblock = Some(blockid.hash);
         }
 
-        (stats, lastblock)
+        (stats, lastblock, true)
     }
 
     pub fn address_search(&self, prefix: &str, limit: usize) -> Vec<String> {
@@ -2222,6 +2332,92 @@ fn from_utxo_cache(utxos_cache: CachedUtxoMap, chain: &ChainQuery) -> UtxoMap {
             (outpoint, (blockid, value))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod read_limit_tests {
+    #[cfg(not(feature = "liquid"))]
+    use super::ScriptStats;
+    use super::{is_newer, ReadLimit};
+    use crate::chain::BlockHash;
+    use bitcoin::hashes::Hash;
+    use std::time::Duration;
+
+    fn block(n: u8) -> BlockHash {
+        BlockHash::from_slice(&[n; 32]).unwrap()
+    }
+
+    /// Reads rows as the loops do and returns how many were read.
+    fn read(rows: &[u8], limit: Option<Duration>) -> usize {
+        let limit = ReadLimit::new(limit);
+        let mut last = None;
+        for (i, n) in rows.iter().enumerate() {
+            if limit.ends_before(last.as_ref(), &block(*n)) {
+                return i;
+            }
+            last = Some(block(*n));
+        }
+        rows.len()
+    }
+
+    #[test]
+    fn without_a_limit_everything_is_read() {
+        assert_eq!(read(&[1, 1, 2, 3], None), 4);
+    }
+
+    #[test]
+    fn an_expired_limit_ends_after_a_whole_block() {
+        assert_eq!(read(&[1, 1, 1, 2, 3], Some(Duration::ZERO)), 3);
+    }
+
+    #[test]
+    fn repeated_reads_reach_the_end() {
+        let rows = [1, 1, 2, 3, 3, 3, 4];
+        let (mut done, mut requests) = (0, 0);
+        while done < rows.len() {
+            done += read(&rows[done..], Some(Duration::ZERO));
+            requests += 1;
+        }
+        assert_eq!((done, requests), (rows.len(), 4));
+    }
+
+    #[test]
+    fn a_slower_read_does_not_replace_newer_progress() {
+        assert!(is_newer(Some(5), None));
+        assert!(is_newer(Some(5), Some(4)));
+        assert!(!is_newer(Some(5), Some(5)));
+        assert!(!is_newer(Some(4), Some(5)));
+    }
+
+    #[test]
+    fn progress_up_to_a_replaced_block_is_not_stored() {
+        assert!(!is_newer(None, None));
+        assert!(!is_newer(None, Some(5)));
+    }
+
+    #[cfg(not(feature = "liquid"))]
+    #[test]
+    fn progress_with_outputs_worth_nothing_is_kept() {
+        let stats = |funded, funded_sum, spent, spent_sum| ScriptStats {
+            tx_count: funded + spent,
+            funded_txo_count: funded,
+            funded_txo_sum: funded_sum,
+            spent_txo_count: spent,
+            spent_txo_sum: spent_sum,
+        };
+        assert!(stats(3, 0, 0, 0).is_sane());
+        assert!(stats(3, 50, 2, 50).is_sane());
+        assert!(stats(2, 50, 2, 50).is_sane());
+
+        assert!(!stats(2, 50, 2, 40).is_sane());
+        assert!(!stats(3, 50, 2, 60).is_sane());
+        assert!(!stats(1, 50, 2, 50).is_sane());
+    }
+
+    #[test]
+    fn a_limit_that_has_not_expired_changes_nothing() {
+        assert_eq!(read(&[1, 2, 3], Some(Duration::from_secs(3600))), 3);
+    }
 }
 
 #[cfg(all(test, feature = "liquid"))]

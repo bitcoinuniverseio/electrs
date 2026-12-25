@@ -879,7 +879,7 @@ fn handle_request(
         (&Method::GET, Some(script_type @ &"address"), Some(script_str), None, None, None)
         | (&Method::GET, Some(script_type @ &"scripthash"), Some(script_str), None, None, None) => {
             let script_hash = to_scripthash(script_type, script_str, config.network_type)?;
-            let stats = query.stats(&script_hash[..]);
+            let stats = query.stats(&script_hash[..])?;
             json_response(
                 json!({
                     *script_type: script_str,
@@ -2100,6 +2100,10 @@ impl From<bitcoin::util::address::Error> for HttpError {
 impl From<errors::Error> for HttpError {
     fn from(e: errors::Error) -> Self {
         warn!("errors::Error: {:?}", e);
+        // Not a bad request: the same request succeeds once the history is read.
+        if let errors::ErrorKind::AddressReadUnfinished(_) = e.kind() {
+            return HttpError(StatusCode::GATEWAY_TIMEOUT, e.to_string());
+        }
         match e.description().to_string().as_ref() {
             "getblock RPC error: {\"code\":-5,\"message\":\"Block not found\"}" => {
                 HttpError::not_found("Block not found".to_string())
