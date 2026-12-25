@@ -215,8 +215,10 @@ impl ScriptStats {
         && self.spent_txo_sum <= self.funded_txo_sum
         // If funded and spent txos are equal (0 balance)
         // Then funded and spent coins must be equal (0 balance)
-        && (self.funded_txo_count == self.spent_txo_count)
-            == (self.funded_txo_sum == self.spent_txo_sum)
+        // The reverse does not hold: unspent outputs can be worth 0. Rejecting
+        // them would discard the progress of a limited read on every request.
+        && (self.funded_txo_count != self.spent_txo_count
+            || self.funded_txo_sum == self.spent_txo_sum)
     }
 }
 
@@ -2318,6 +2320,8 @@ fn from_utxo_cache(utxos_cache: CachedUtxoMap, chain: &ChainQuery) -> UtxoMap {
 
 #[cfg(test)]
 mod read_limit_tests {
+    #[cfg(not(feature = "liquid"))]
+    use super::ScriptStats;
     use super::{is_newer, ReadLimit};
     use crate::chain::BlockHash;
     use bitcoin::hashes::Hash;
@@ -2373,6 +2377,25 @@ mod read_limit_tests {
     fn progress_up_to_a_replaced_block_is_not_stored() {
         assert!(!is_newer(None, None));
         assert!(!is_newer(None, Some(5)));
+    }
+
+    #[cfg(not(feature = "liquid"))]
+    #[test]
+    fn progress_with_outputs_worth_nothing_is_kept() {
+        let stats = |funded, funded_sum, spent, spent_sum| ScriptStats {
+            tx_count: funded + spent,
+            funded_txo_count: funded,
+            funded_txo_sum: funded_sum,
+            spent_txo_count: spent,
+            spent_txo_sum: spent_sum,
+        };
+        assert!(stats(3, 0, 0, 0).is_sane());
+        assert!(stats(3, 50, 2, 50).is_sane());
+        assert!(stats(2, 50, 2, 50).is_sane());
+
+        assert!(!stats(2, 50, 2, 40).is_sane());
+        assert!(!stats(3, 50, 2, 60).is_sane());
+        assert!(!stats(1, 50, 2, 50).is_sane());
     }
 
     #[test]
