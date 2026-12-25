@@ -30,6 +30,16 @@ error_chain! {
             display("The address history is still being read (done up to block {}). Try again.", height)
         }
 
+        NothingSent(msg: String) {
+            description("The node did not take the request. Nothing was sent.")
+            display("The node did not take the request. Nothing was sent. ({})", msg)
+        }
+
+        SendUnclear(msg: String) {
+            description("The node did not confirm. The transaction may have been sent. Check it before sending again.")
+            display("The node did not confirm. The transaction may have been sent. Check it before sending again. ({})", msg)
+        }
+
         #[cfg(feature = "electrum-discovery")]
         ElectrumClient(e: electrum_client::Error) {
             description("Electrum client error")

@@ -1474,9 +1474,7 @@ fn handle_request(
                     .ok_or_else(|| HttpError::from("Missing tx".to_string()))?,
                 _ => return http_message(StatusCode::METHOD_NOT_ALLOWED, "Invalid method", 0),
             };
-            let txid = query
-                .broadcast_raw(&txhex)
-                .map_err(|err| HttpError::from(err.description().to_string()))?;
+            let txid = query.broadcast_raw(&txhex).map_err(send_error)?;
             http_message(StatusCode::OK, txid.to_hex(), 0)
         }
         (&Method::POST, Some(&"txs"), Some(&"test"), None, None, None) => {
@@ -1567,7 +1565,7 @@ fn handle_request(
 
             let result = query
                 .submit_package(txhexes, maxfeerate, maxburnamount)
-                .map_err(|err| HttpError::from(err.description().to_string()))?;
+                .map_err(send_error)?;
 
             json_response(result, TTL_SHORT)
         }
@@ -2060,6 +2058,17 @@ impl HttpError {
     fn not_found(msg: String) -> Self {
         HttpError(StatusCode::NOT_FOUND, msg)
     }
+}
+
+/// Only an answer of the node itself is a refusal (400). Without one, the caller
+/// has to know whether the transaction may be on its way.
+fn send_error(err: errors::Error) -> HttpError {
+    let status = match err.kind() {
+        errors::ErrorKind::NothingSent(_) => StatusCode::SERVICE_UNAVAILABLE,
+        errors::ErrorKind::SendUnclear(_) => StatusCode::GATEWAY_TIMEOUT,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    HttpError(status, err.description().to_string())
 }
 
 impl From<String> for HttpError {
