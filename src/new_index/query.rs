@@ -109,6 +109,7 @@ impl Query {
             scripthash,
             self.config.utxos_limit,
             super::db::DBFlush::Enable,
+            self.config.address_read_time_limit,
         )?;
         let mempool = self.mempool();
         utxos.retain(|utxo| !mempool.has_spend(&OutPoint::from(utxo)));
@@ -130,11 +131,15 @@ impl Query {
         confirmed_txids.chain(mempool_txids).collect()
     }
 
-    pub fn stats(&self, scripthash: &[u8]) -> (ScriptStats, ScriptStats) {
-        (
-            self.chain.stats(scripthash, super::db::DBFlush::Enable),
+    pub fn stats(&self, scripthash: &[u8]) -> Result<(ScriptStats, ScriptStats)> {
+        Ok((
+            self.chain.stats(
+                scripthash,
+                super::db::DBFlush::Enable,
+                self.config.address_read_time_limit,
+            )?,
             self.mempool().stats(scripthash),
-        )
+        ))
     }
 
     pub fn lookup_txn(&self, txid: &Txid) -> Option<Transaction> {
